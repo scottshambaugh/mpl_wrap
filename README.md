@@ -181,11 +181,14 @@ holding the pole you pass as `pole="north"` or `pole="south"`. The filled
 helpers need shapely, which cartopy already installs.
 
 ```python
+from cartopy.geodesic import Geodesic
 from mpl_wrap import fill_wrapped
 
-# lon, lat: the vertices of a closed area
-fill_wrapped(ax, lon, lat, alpha=0.3, edgecolor="C0")  # the smaller area (default)
-fill_wrapped(ax, lon, lat, pole="north", alpha=0.3)  # the side holding the north pole
+# A circle of radius 5000 km
+lon, lat = Geodesic().circle(-75, -55, 5_000_000, n_samples=360).T
+
+fill_wrapped(ax, lon, lat, facecolor=("C0", 0.3), edgecolor="C0")  # the smaller area (default)
+fill_wrapped(ax, lon, lat, pole="north", facecolor=("C0", 0.3), edgecolor="C0")  # the side with the north pole
 ```
 
 <p align="center">

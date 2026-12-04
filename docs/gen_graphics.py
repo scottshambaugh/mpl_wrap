@@ -228,36 +228,28 @@ def geo_demo(savedir: Path = SAVEDIR) -> None:
     _save_demo(fig, savedir, "geo_demo.png")
 
 
-def _ring(lat0: float, lon0: float, radius: float, n: int = 360) -> tuple[Any, Any]:
-    """The points ``radius`` degrees of arc from a centre, at ``n`` bearings."""
-    b = np.radians(np.linspace(0.0, 360.0, n, endpoint=False))
-    a, p0, l0 = np.radians(radius), np.radians(lat0), np.radians(lon0)
-    lat = np.arcsin(np.clip(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b), -1, 1))
-    lon = l0 + np.arctan2(np.sin(b) * np.sin(a) * np.cos(p0), np.cos(a) - np.sin(p0) * np.sin(lat))
-    return np.degrees(lon), np.degrees(lat)
-
-
 def fill_demo(savedir: Path = SAVEDIR) -> None:
-    """The README fill_wrapped plot: rings filled on the smaller area, or by pole."""
+    """The README fill_wrapped plot: one circle round the south pole, filled on its smaller side, then by pole."""
     try:
         import cartopy.crs as ccrs
+        from cartopy.geodesic import Geodesic
     except ImportError:
         print("Skipped fill_demo: cartopy is not installed")
         return
 
     from mpl_wrap import fill_wrapped
 
+    # A circle of radius 5000 km
+    lon, lat = Geodesic().circle(-75, -55, 5_000_000, n_samples=360).T
+
     fig, axs = plt.subplots(1, 2, figsize=(10, 2.9), subplot_kw={"projection": ccrs.Robinson()})
-    for ax, title in zip(axs, ["smaller area (default)", 'pole="north"']):
+    for ax, pole in zip(axs, [None, "north"]):
         ax.set_global()
         ax.coastlines(linewidth=0.4, color="0.55")
         ax.gridlines(linewidth=0.3, color="0.9")
-        ax.set_title(title, fontsize=9)
-    rings = [(0.0, -75.0, 81.3), (52.7, 174.1, 9.0), (81.4, -20.0, 26.0)]
-    for i, ring in enumerate(rings):
-        fill_wrapped(axs[0], *_ring(*ring), facecolor=(f"C{i}", 0.3), edgecolor=f"C{i}")
-    # The same footprint ring, filled on its other side.
-    fill_wrapped(axs[1], *_ring(*rings[0]), pole="north", facecolor=("C0", 0.3), edgecolor="C0")
+        fill_wrapped(ax, lon, lat, pole=pole, facecolor=("C0", 0.3), edgecolor="C0")
+    axs[0].set_title("smaller area (default)", fontsize=9)
+    axs[1].set_title('pole="north"', fontsize=9)
 
     _save_demo(fig, savedir, "fill_demo.png")
 
