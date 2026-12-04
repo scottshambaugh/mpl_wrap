@@ -7,6 +7,12 @@
 
 ## [Unreleased]
 ### Added
+### Changed
+### Removed
+
+## [0.4.0] - 2026-12-03
+### Added
+* Python 3.15 support
 * `fill_wrapped`, filling the inside of a closed ring, as `ax.fill` does. On a
   geographic axes the ring may cross the antimeridian or go round a pole.
   Needs shapely
@@ -16,7 +22,6 @@
   view
 * Fixed a `fill_between_wrapped` band with colours mapped from an array
   stroking its tile seams
-### Removed
 
 ## [0.3.1] - 2026-09-10
 ### Added

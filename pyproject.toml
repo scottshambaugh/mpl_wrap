@@ -1,6 +1,6 @@
 [project]
 name = "mpl_wrap"
-version = "0.3.1"
+version = "0.4.0"
 description = "Matplotlib helper library for plotting wrapped, angular, or periodic data."
 authors = [{ name = "Scott Shambaugh", email = "scottshambaugh@users.noreply.github.com" }]
 requires-python = ">=3.10, <4"
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
     "matplotlib>=3.10.0",
