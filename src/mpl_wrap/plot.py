@@ -47,6 +47,7 @@ __all__ = [
     "fill_around",
     "fill_between_wrapped",
     "fill_betweenx_wrapped",
+    "fill_wrapped",
     "hlines_wrapped",
     "plot_wrapped",
     "scatter_wrapped",
@@ -934,7 +935,7 @@ def _fill_band(
             t_v: np.ndarray, f1_v: np.ndarray, f2_v: np.ndarray, along_lon: bool
         ) -> tuple[np.ndarray, np.ndarray]:
             shape = geo.band_region(t_v, f1_v, f2_v, along_lon, limits, lon_min)
-            return geo.region_path(shape)
+            return geo.region_path(geo.fit_to_view(shape, ax, lon_min))
 
         wx = wy = None
     band = WrapFillBetween(
@@ -1000,32 +1001,127 @@ def fill_around(
         The band artist, as from `fill_between_wrapped`. ``set_data(x, y, y)``
         rebuilds it around a new track.
     """
+    return _fill_region(
+        ax,
+        x,
+        y,
+        wrapx,
+        wrapy,
+        kwargs,
+        lambda lon, lat, limits, lon_min: geo.corridor_region(lon, lat, width, limits, lon_min),
+        lambda x, y, wx, wy: geo.plane_corridor_region(x, y, width, wx, wy),
+    )
+
+
+def _fill_region(
+    ax: Axes,
+    x: Any,
+    y: Any,
+    wrapx: WrapSpec,
+    wrapy: WrapSpec,
+    kwargs: dict[str, Any],
+    on_sphere: Any,
+    on_plane: Any,
+    outline: bool = False,
+) -> WrapFillBetween:
+    """Add the region one curve sets, built on the globe or in the data plane.
+
+    ``on_sphere(lon, lat, limits, lon_min)`` and ``on_plane(x, y, wrapx,
+    wrapy)`` return the region as a shapely geometry. The artist is a band
+    whose second edge is unused, so ``set_data(x, y, y)`` rebuilds it. With
+    ``outline`` the edge strokes the curve as a closed ring, not the region's
+    boundary.
+    """
     g = geo.setup(ax, kwargs)
     wx, wy = _geo_windows(g, *_windows(ax, wrapx, wrapy))
-    if g.on:
-        limits = geo.pole_limits(ax)
-        lon_min = geo.LON_MIN if wx is None else float(wx[0])
+    limits = geo.pole_limits(ax)
+    lon_min = geo.LON_MIN if wx is None else float(wx[0])
 
-        def region(
-            t_v: np.ndarray, f1_v: np.ndarray, _f2: np.ndarray, _along_lon: bool
-        ) -> tuple[np.ndarray, np.ndarray]:
-            # A corridor is set by one curve, so the band's second edge is unused.
-            return geo.region_path(geo.corridor_region(t_v, f1_v, width, limits, lon_min))
+    def region(
+        t: np.ndarray, f1: np.ndarray, _f2: np.ndarray, _along: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if g.on:
+            return geo.region_path(geo.fit_to_view(on_sphere(t, f1, limits, lon_min), ax, lon_min))
+        return geo.region_path(on_plane(t, f1, wx, wy))
 
-    else:
-
-        def region(
-            t_v: np.ndarray, f1_v: np.ndarray, _f2: np.ndarray, _along_lon: bool
-        ) -> tuple[np.ndarray, np.ndarray]:
-            return geo.region_path(geo.plane_corridor_region(t_v, f1_v, width, wx, wy))
+    def ring(t: np.ndarray, f1: np.ndarray) -> Path:
+        line = geo.ring_outline(t, f1, g.on)
+        return _polyline_path(*wrap_line(*line, wrapx=wx, wrapy=wy, geographic=g.on))
 
     kwargs = _next_fill_color(ax, kwargs)
     x = _to_num(ax.xaxis, x)
     y = _to_num(ax.yaxis, y)
-    band = WrapFillBetween("x", x, y, y, region=region, **kwargs)
+    band = WrapFillBetween("x", x, y, y, region=region, outline=ring if outline else None, **kwargs)
     ax.add_collection(band, autolim=g.crs is None)
     _window_clip(ax, band, wx, wy, g.crs)
     return band
+
+
+def fill_wrapped(
+    ax: Axes,
+    x: Any,
+    y: Any,
+    *,
+    wrapx: WrapSpec = None,
+    wrapy: WrapSpec = None,
+    pole: Literal["north", "south"] | None = None,
+    **kwargs: Any,
+) -> WrapFillBetween:
+    """Fill the inside of a closed ring on a wrapped axis.
+
+    Mirrors ``ax.fill``. The ring is built as one region and folded into the
+    window(s), so it fills once with no double alpha. It need not be closed,
+    either orientation fills the same region, and NaNs split it into rings
+    whose regions are unioned. Needs shapely.
+
+    On a geographic axes ``x`` and ``y`` are longitude and latitude in degrees.
+    Edges run straight in longitude and latitude, and a longitude step of more
+    than 180 degrees wraps the short way round. The ring passes over a pole
+    where its latitude continues past it, or at a vertex on it. A geodetic
+    ring, which jumps 180 degrees in longitude there instead, goes through
+    `unfold_poles` first.
+
+    A ring that does not go round a pole fills the side holding neither pole,
+    or with ``pole`` the outside, holding both. One that goes round a pole, or
+    over it, splits the globe in two and fills the smaller side, or the side
+    holding ``pole`` if the ring does not pass over that pole. An exact
+    hemisphere fills the same side either way round.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        The axes to plot on.
+    x, y : array-like
+        The ring's vertices, continuous (unwrapped).
+    wrapx, wrapy : (min, max) or False, optional
+        Wrap windows, as for `fill_between_wrapped`. On a geographic axes
+        ``wrapx`` defaults to (-180, 180) and ``wrapy`` is ignored.
+    pole : {"north", "south"}, optional
+        On a geographic axes, the pole whose side of the ring to fill. Ignored
+        otherwise.
+    **kwargs
+        Forwarded to the ``FillBetweenPolyCollection`` (color, alpha, ...), as
+        in ``ax.fill_between``. An edge, if drawn, strokes the ring.
+
+    Returns
+    -------
+    WrapFillBetween
+        The region artist, as from `fill_between_wrapped`, not the polygons
+        ``ax.fill`` returns. ``set_data(x, y, y)`` rebuilds it from a new ring.
+    """
+    if pole not in (None, "north", "south"):
+        raise ValueError(f"fill_wrapped() pole={pole!r} is not one of [None, 'north', 'south'].")
+    return _fill_region(
+        ax,
+        x,
+        y,
+        wrapx,
+        wrapy,
+        kwargs,
+        lambda lon, lat, limits, lon_min: geo.ring_region(lon, lat, limits, lon_min, pole),
+        geo.plane_ring_region,
+        outline=True,
+    )
 
 
 def step_wrapped(

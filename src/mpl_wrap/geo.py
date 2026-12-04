@@ -44,6 +44,10 @@ _ANTIPODE = 180.0  # the longitude shift applied on crossing a pole
 # side. Near a pole a few degrees of longitude is most of the way round the map.
 _MAX_EDGE = 1.0
 
+# Regions are unioned on a grid this fine relative to their coordinates, well
+# above rounding error and far below anything drawn.
+_GRID = 1e-12
+
 
 def _shapely() -> Any:
     """The shapely package, which builds the regions, with a clear error if missing."""
@@ -71,6 +75,22 @@ def _ccrs() -> Any:
             "A GeoAxes needs cartopy. Install it with 'pip install cartopy'."
         ) from exc
     return ccrs
+
+
+def _cached(cache: dict[Any, Any], key: Any, compute: Any) -> Any:
+    """``compute()``, kept in ``cache`` under ``key``, or run afresh if it is unhashable."""
+    try:
+        if key in cache:
+            return cache[key]
+    except TypeError:
+        return compute()
+    cache[key] = value = compute()
+    return value
+
+
+def _short_way(dlon: Any) -> Any:
+    """A longitude step taken the short way round, in [-180, 180)."""
+    return (dlon + _ANTIPODE) % (2 * _ANTIPODE) - _ANTIPODE
 
 
 def pole_bands(lat: np.ndarray) -> np.ndarray:
@@ -137,7 +157,7 @@ def unfold_poles(lon: Any, lat: Any) -> tuple[np.ndarray, np.ndarray]:
         return lon.copy(), lat.copy()
     finite = np.isfinite(lon) & np.isfinite(lat)
     lon_ok, lat_ok = np.where(finite, lon, 0.0), np.where(finite, lat, 0.0)
-    step = (np.diff(lon_ok) + _ANTIPODE) % (2 * _ANTIPODE) - _ANTIPODE
+    step = _short_way(np.diff(lon_ok))
     passes = (np.abs(step) > 0.5 * _ANTIPODE) & finite[:-1] & finite[1:]
     # From an even band the north pole leads up and the south pole down, and
     # from an odd band the reverse, so alternating poles carry the track on
@@ -152,7 +172,7 @@ def unfold_poles(lon: Any, lat: Any) -> tuple[np.ndarray, np.ndarray]:
     out_lat = np.where(odd, _LAT_PERIOD * band - lat, lat + _LAT_PERIOD * band)
     out_lon = np.where(odd, lon - _ANTIPODE, lon)
     # With the passes undone, what is left is ordinary antimeridian wrapping.
-    step = (np.diff(np.where(finite, out_lon, 0.0)) + _ANTIPODE) % (2 * _ANTIPODE) - _ANTIPODE
+    step = _short_way(np.diff(np.where(finite, out_lon, 0.0)))
     unwrapped = out_lon[0] + np.concatenate([[0.0], np.cumsum(step)])
     return np.where(finite, unwrapped, lon), np.where(finite, out_lat, lat)
 
@@ -215,30 +235,68 @@ def pole_polyline(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndar
     return out_lon, out_lat, sample_idx
 
 
+def _nonzero(shape: Any) -> list[Any]:
+    """The faces of an invalid shape's rings that matplotlib fills, by nonzero winding.
+
+    Each ring is cut at its crossings into faces, and each face is kept if the
+    ring winds round it, either way and any number of times. Holes are cut
+    out after. Anything but a polygon is dropped.
+    """
+    shapely = _shapely()
+    parts = []
+    for ring in shapely.get_parts(shape):
+        if ring.geom_type == "Polygon" and not ring.is_empty:
+            parts.extend(_nonzero_ring(ring))
+    return parts
+
+
+def _nonzero_ring(ring: Any) -> list[Any]:
+    """`_nonzero` for one polygon."""
+    shapely = _shapely()
+    xy = np.asarray(ring.exterior.coords)[:, :2]
+    faces = shapely.get_parts(
+        shapely.polygonize(shapely.get_parts(shapely.unary_union(shapely.LineString(xy))))
+    )
+    if not len(faces):
+        return []
+    points = shapely.get_coordinates(shapely.point_on_surface(faces))
+    a = xy[None, :-1] - points[:, None]
+    b = xy[None, 1:] - points[:, None]
+    turns = np.arctan2(a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0], (a * b).sum(-1))
+    winding = np.round(turns.sum(axis=1) / (2 * np.pi))
+    shape = shapely.unary_union(faces[winding != 0])
+    for hole in ring.interiors:
+        shape = shape.difference(shapely.Polygon(hole))
+    return list(shapely.get_parts(shape))
+
+
 def _polygons(rings: Any) -> Any:
     """Union rings into one valid area, dropping anything that is not a polygon.
 
-    Self-crossing rings resolve into valid parts under ``buffer(0)``. Cutting
-    and unioning can leave stray points and lines behind, such as a band edge
-    that just touches a pole, and only areas are kept.
+    A self-crossing ring fills as matplotlib fills it. Cutting and unioning can
+    leave stray points and lines behind, such as a band edge that just touches
+    a pole, and only areas are kept. The union snaps to a grid fine relative to
+    the coordinates, so pieces moved a whole period apart meet without a gap.
     """
     shapely = _shapely()
     areas: list[Any] = []
     for ring in rings:
-        shape = ring if ring.is_valid else ring.buffer(0)
-        areas.extend(
-            p for p in shapely.get_parts(shape) if p.geom_type == "Polygon" and not p.is_empty
-        )
+        parts = shapely.get_parts(ring) if ring.is_valid else _nonzero(ring)
+        areas.extend(p for p in parts if p.geom_type == "Polygon" and not p.is_empty)
     if not areas:
         return shapely.Polygon()
-    return shapely.unary_union(shapely.MultiPolygon(areas) if len(areas) > 1 else areas[0])
+    if len(areas) == 1:
+        return areas[0]
+    shape = shapely.MultiPolygon(areas)
+    grid = _GRID * float(np.abs(shape.bounds).max())
+    return shapely.unary_union(shape, grid_size=grid or None)
 
 
-def _runs(good: np.ndarray) -> Any:
-    """The index runs of consecutive usable samples, each long enough to fill."""
+def _runs(good: np.ndarray, min_len: int = 2) -> Any:
+    """The index runs of consecutive usable samples, each at least ``min_len`` long."""
     for run in np.split(np.arange(len(good)), np.nonzero(~good)[0]):
         run = run[good[run]]
-        if len(run) >= 2:
+        if len(run) >= min_len:
             yield run
 
 
@@ -273,6 +331,156 @@ def band_region(
     if not rings:
         return shapely.Polygon()
     return to_sphere(_polygons(rings), limits, lon_min)
+
+
+def _sphere_area(shape: Any) -> float:
+    """The area of a lon/lat region on the unit sphere, in steradians.
+
+    Exact in the cylindrical equal-area plane ``(lon, sin(lat))`` for a region
+    whose edges are short, as `to_sphere` leaves them.
+    """
+    return float(
+        _shapely()
+        .transform(shape, lambda xy: np.c_[np.radians(xy[:, 0]), np.sin(np.radians(xy[:, 1]))])
+        .area
+    )
+
+
+def _ring_path(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, set[float], int]:
+    """A ring, read as `fill_wrapped` describes, as a path in the unwrapped lon/lat plane.
+
+    The ring is closed, and runs along the pole line wherever it reaches a
+    pole. A ring that winds round in longitude is closed along a pole
+    line too, after rolling it to start at its vertex nearest that pole so the
+    closing edges never cross it. Returns the closed path, the poles it
+    touches, and its winding, the number of turns it makes in longitude.
+    """
+
+    def step(dlon: np.ndarray) -> np.ndarray:  # more than half a turn wraps the short way
+        return np.where(np.abs(dlon) > _ANTIPODE, _short_way(dlon), dlon)
+
+    def on_pole(lat: np.ndarray) -> np.ndarray:
+        return np.isclose(np.abs(lat), LAT_MAX, rtol=0.0, atol=1e-9)
+
+    # Closed by a straight edge back to the first vertex, as ax.fill closes,
+    # unless it already ends there on the globe.
+    ends_lon, ends_lat = fold_poles(lon[[0, -1]], lat[[0, -1]])
+    closed = np.isclose(ends_lat[0], ends_lat[1], rtol=0.0, atol=1e-9) and (
+        on_pole(ends_lat[0]) or abs(_short_way(ends_lon[1] - ends_lon[0])) < 1e-9
+    )
+    if not closed:
+        lon = np.r_[lon, lon[-1] + step(lon[:1] - lon[-1])]
+        lat = np.r_[lat, lat[:1]]
+    # pole_bands puts the north pole itself in the band beyond it.
+    lat = np.where(np.isclose(lat, LAT_MAX, rtol=0.0, atol=1e-10), LAT_MAX - 1e-10, lat)
+    lon, lat, samples = pole_polyline(lon, lat)  # NaN-broken where an edge crosses a pole
+    given = np.zeros(len(lon), dtype=bool)
+    given[samples] = True
+    keep = np.isfinite(lat)
+    if not closed:
+        keep[samples[-1]] = False  # the copy of the first vertex
+    lon, lat, given = lon[keep], lat[keep], given[keep]
+    pole = on_pole(lat)
+    lat = np.where(pole, np.sign(lat) * LAT_MAX, lat)
+    # A pole has no longitude, so the edges into and out of a vertex given on
+    # one follow its neighbours' meridians, or its own toward the other pole.
+    # Where an edge crosses a pole, the crossing keeps the edge's longitude.
+    before, after = np.roll(np.arange(len(lon)), 1), np.roll(np.arange(len(lon)), -1)
+    own = given & pole
+    lon_in = np.where(own & ~pole[before], lon[before], lon)
+    lon_out = np.where(own & ~pole[after], lon[after], lon)
+    used = np.c_[np.ones(len(lon), dtype=bool), own]
+    lon, lat = np.c_[lon_in, lon_out][used], np.c_[lat, lat][used]
+
+    turn = step(np.roll(lon, -1) - lon)
+    # A step along a pole line is a point on the globe, so may go either way
+    # round: as few as can are turned to leave the fewest turns in longitude.
+    free = (lat == np.roll(lat, -1)) & (np.abs(lat) == LAT_MAX)
+    winding = int(np.round(turn.sum() / (2 * _ANTIPODE)))
+    for sign in (1, -1):
+        options = np.nonzero(free & (sign * turn > 0))[0]
+        flip = options[np.argsort(-sign * turn[options])][: max(sign * winding, 0)]
+        turn[flip] -= sign * 2 * _ANTIPODE
+        winding -= sign * len(flip)
+    poles = set(lat[np.abs(lat) == LAT_MAX].tolist())
+    # Closed across the north pole, or the south if it touches the north alone.
+    close = LAT_MIN if poles == {LAT_MAX} else LAT_MAX
+    if winding:
+        first = int(np.argmax(lat) if close == LAT_MAX else np.argmin(lat))
+        lon, lat, turn = (np.roll(v, -first) for v in (lon, lat, turn))
+
+    along = lon[0] + np.concatenate([[0.0], np.cumsum(turn)])
+    path = np.c_[along, np.r_[lat, lat[:1]]]
+    if winding:
+        path = np.vstack([path, [[along[-1], close], [lon[0], close]]])
+    return path, poles, winding
+
+
+def _rings(x: Any, y: Any) -> Any:
+    """Each ring's vertices, split at non-finite samples, as (x, y) pairs."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    for run in _runs(np.isfinite(x) & np.isfinite(y), min_len=3):
+        yield x[run], y[run]
+
+
+def ring_outline(x: Any, y: Any, geographic: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Each ring closed on itself, as a NaN-broken polyline for `wrap_line`.
+
+    On the globe the ring is read as for its fill, and broken at each pass
+    over a pole instead of running along the pole line.
+    """
+    pieces = []
+    for ring_x, ring_y in _rings(x, y):
+        if not geographic:
+            pieces.append(np.c_[np.r_[ring_x, ring_x[0]], np.r_[ring_y, ring_y[0]]])
+            continue
+        path, _, winding = _ring_path(ring_x, ring_y)
+        if winding:
+            path = path[:-2]  # the closing edges along a pole line
+        on_pole = np.abs(path[:, 1]) == LAT_MAX
+        along_pole = np.nonzero(on_pole[:-1] & on_pole[1:])[0] + 1
+        pieces.append(np.insert(path, along_pole, np.nan, axis=0))
+    if not pieces:
+        return np.empty(0), np.empty(0)
+    line = np.vstack([np.vstack([p, [[np.nan, np.nan]]]) for p in pieces])[:-1]
+    return line[:, 0], line[:, 1]
+
+
+def ring_region(
+    lon: np.ndarray,
+    lat: np.ndarray,
+    limits: tuple[float, float] = (LAT_MIN, LAT_MAX),
+    lon_min: float = LON_MIN,
+    pole: str | None = None,
+) -> Any:
+    """The region a closed ring bounds on the globe, as a shapely geometry.
+
+    The side is chosen as `fill_wrapped` describes. Each NaN-separated run is
+    its own ring, and the regions are unioned. ``limits`` and ``lon_min`` are
+    as for `to_sphere`.
+    """
+    shapely = _shapely()
+    target = {None: None, "north": LAT_MAX, "south": LAT_MIN}[pole]
+    regions = []
+    for ring_lon, ring_lat in _rings(lon, lat):
+        path, poles, winding = _ring_path(ring_lon, ring_lat)
+        if abs(winding) > 1:
+            raise ValueError(
+                f"fill_wrapped() ring winds {abs(winding)} times round the poles; "
+                "a ring that bounds a region winds at most once."
+            )
+        # The path's polygon holds no pole, or a winding ring's closing pole.
+        inside = to_sphere(_polygons([shapely.Polygon(path)]), lon_min=lon_min)
+        if target is not None and target not in poles:
+            keep = bool(winding) and target == path[-1, 1]
+        elif not (winding or poles):
+            keep = True
+        else:
+            # The smaller side, or on an exact hemisphere the path's own.
+            keep = _sphere_area(inside) <= 2 * np.pi * (1 + 1e-6)
+        regions.append(inside if keep else _complement(inside, lon_min))
+    return _trim(_polygons(regions), limits, lon_min)
 
 
 def to_sphere(
@@ -313,8 +521,22 @@ def to_sphere(
     world = _tiles(sphere, False, lon_min, 2 * _ANTIPODE, unturn)
     if world.is_empty:
         return shapely.Polygon()
-    window = shapely.box(lon_min, limits[0], lon_min + 2 * _ANTIPODE, limits[1])
-    return world.intersection(window).segmentize(_MAX_EDGE)
+    return _trim(world, limits, lon_min)
+
+
+def _lon_band(lon_min: float, lat_lo: float, lat_hi: float) -> Any:
+    """The box spanning the longitude window, between two latitudes."""
+    return _shapely().box(lon_min, lat_lo, lon_min + 2 * _ANTIPODE, lat_hi)
+
+
+def _complement(shape: Any, lon_min: float) -> Any:
+    """The rest of the globe, outside a region."""
+    return _lon_band(lon_min, LAT_MIN, LAT_MAX).difference(shape)
+
+
+def _trim(shape: Any, limits: tuple[float, float], lon_min: float) -> Any:
+    """Trim a region on the globe to the latitude limits, densified for projecting."""
+    return shape.intersection(_lon_band(lon_min, *limits)).segmentize(_MAX_EDGE)
 
 
 def _tiles(shape: Any, vertical: bool, origin: float, period: float, move: Any) -> Any:
@@ -400,6 +622,65 @@ def plane_corridor_region(
     if not pieces:
         return shapely.Polygon()
     return to_window(_polygons(pieces), wrapx, wrapy)
+
+
+def plane_ring_region(x: np.ndarray, y: np.ndarray, wrapx: Any = None, wrapy: Any = None) -> Any:
+    """The region a closed ring bounds in the data plane, folded into the window(s).
+
+    Each NaN-separated run is its own ring, and the regions are unioned.
+    """
+    rings = [_shapely().Polygon(np.c_[ring_x, ring_y]) for ring_x, ring_y in _rings(x, y)]
+    return to_window(_polygons(rings), wrapx, wrapy)
+
+
+# One entry per projection and window: the visible part of the globe.
+_views: dict[Any, Any] = {}
+
+
+def _view(projection: Any, lon_min: float) -> Any:
+    """The part of the globe a projection shows, or None if it shows all of it.
+
+    A view whose centre's antipode it cannot project, or projects far off, such
+    as an orthographic, geostationary or polar stereographic one, is bounded by
+    its rim, drawn a hair inside the edge and inverse projected. The view is
+    the side of that ring holding its centre.
+    """
+    return _cached(_views, (projection, lon_min), lambda: _measure_view(projection, lon_min))
+
+
+def _measure_view(projection: Any, lon_min: float) -> Any:
+    """The visible part of the globe `_view` returns."""
+    plate_carree = _ccrs().PlateCarree()
+    domain = projection.domain
+    centre = domain.centroid
+    lon, lat = plate_carree.transform_point(centre.x, centre.y, projection)
+    antipode = projection.transform_point(lon + _ANTIPODE, -lat, plate_carree)
+    # An antipode near the domain, as on its edge or past a conic's cutoff, is
+    # one cartopy handles. Only one off at infinity bounds the view.
+    near = np.sqrt(domain.area)
+    if np.isfinite(antipode).all() and domain.distance(_shapely().Point(antipode)) <= near:
+        return None
+    rim = projection.boundary.segmentize(projection.boundary.length / 720.0)
+    middle = np.asarray([centre.x, centre.y])
+    rim = middle + (np.asarray(rim.coords)[:-1, :2] - middle) * (1.0 - 1e-4)
+    rim_lon, rim_lat = plate_carree.transform_points(projection, rim[:, 0], rim[:, 1])[:, :2].T
+    view = ring_region(rim_lon, rim_lat, lon_min=lon_min)
+    held = view.covers(_shapely().Point(lon_min + (lon - lon_min) % (2 * _ANTIPODE), lat))
+    return view if held else _complement(view, lon_min)
+
+
+def fit_to_view(shape: Any, ax: Axes, lon_min: float = LON_MIN) -> Any:
+    """Clip a region on a GeoAxes to the part of the globe its view shows.
+
+    cartopy draws nothing, or the wrong side, for a region that reaches past
+    what a view can show, such as one covering a whole orthographic view or
+    holding the south pole on a north polar stereographic one. Clipped, its
+    edge lies within the view. Clipping hides nothing that would have shown.
+    """
+    if shape.is_empty or not is_geoaxes(ax):
+        return shape
+    view = _view(ax.projection, lon_min)  # type: ignore[attr-defined]
+    return shape if view is None else shape.intersection(view)
 
 
 def region_path(geometry: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -512,7 +793,7 @@ def corridor_region(
         centre = np.unwrap(points[run][:, 0], period=360.0)
         sides = []
         for edge in (left, right):
-            offset = (edge[run][:, 0] - points[run][:, 0] + _ANTIPODE) % 360.0 - _ANTIPODE
+            offset = _short_way(edge[run][:, 0] - points[run][:, 0])
             sides.append(np.column_stack([centre + offset, edge[run][:, 1]]))
         rings.append(shapely.Polygon(np.vstack([sides[0], sides[1][::-1]])))
 
@@ -631,13 +912,11 @@ def pole_limits(ax: Axes) -> tuple[float, float]:
     if not is_geoaxes(ax):
         return LAT_MIN, LAT_MAX
     projection = ax.projection  # type: ignore[attr-defined]
-    try:
-        cached = _pole_limits.get(projection)
-    except TypeError:  # an unhashable projection: measure it every time
-        cached = None
-    if cached is not None:
-        return cached
+    return _cached(_pole_limits, projection, lambda: _measure_pole_limits(projection))
 
+
+def _measure_pole_limits(projection: Any) -> tuple[float, float]:
+    """The latitude limits `pole_limits` returns, found by bisection."""
     plate_carree = _ccrs().PlateCarree()
     # An off-centre projection reaches furthest along its own central meridian,
     # so that meridian is sampled as well as the round-number ones.
@@ -662,12 +941,7 @@ def pole_limits(ax: Axes) -> tuple[float, float]:
             near, far = (middle, far) if reaches(middle) else (near, middle)
         limits.append(near)
 
-    result = (limits[0], limits[1])
-    try:
-        _pole_limits[projection] = result
-    except TypeError:
-        pass
-    return result
+    return limits[0], limits[1]
 
 
 def crs_for(ax: Axes) -> Any | None:

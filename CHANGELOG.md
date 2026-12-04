@@ -7,7 +7,13 @@
 
 ## [Unreleased]
 ### Added
+* `fill_wrapped`, filling the inside of a closed ring, as `ax.fill` does. On a
+  geographic axes the ring may cross the antimeridian or go round a pole.
+  Needs shapely
 ### Changed
+* Fixed filled regions on a geographic axes losing a lobe where their edges
+  cross, or not drawing when they cover a whole orthographic or geostationary
+  view
 ### Removed
 
 ## [0.3.1] - 2026-09-10

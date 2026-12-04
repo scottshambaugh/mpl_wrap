@@ -17,6 +17,7 @@ from mpl_wrap import (
     errorbar_wrapped,
     fill_around,
     fill_between_wrapped,
+    fill_wrapped,
     hlines_wrapped,
     plot_wrapped,
     scatter_wrapped,
@@ -29,6 +30,7 @@ from mpl_wrap import (
 from mpl_wrap.plot import _WindowEdgeLocator
 
 ccrs = pytest.importorskip("cartopy.crs")
+shapely = pytest.importorskip("shapely")
 from cartopy.mpl.geoaxes import GeoAxes, InterProjectionTransform
 
 from mpl_wrap import geo
@@ -326,6 +328,318 @@ def test_fill_around_stays_inside_the_lon_lat_domain() -> None:
     assert bounds[:, 0].min() >= -180.0 and bounds[:, 2].max() <= 180.0
 
 
+# fill_wrapped
+
+
+def cap(lat0: float, lon0: float, radius: float, n: int = 360):
+    """The edge of a spherical cap, by the destination formula at ``n`` bearings."""
+    b = np.radians(np.arange(n) * 360.0 / n)
+    a, p0, l0 = np.radians(radius), np.radians(lat0), np.radians(lon0)
+    lat = np.arcsin(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b))
+    lon = l0 + np.arctan2(np.sin(b) * np.sin(a) * np.cos(p0), np.cos(a) - np.sin(p0) * np.sin(lat))
+    return np.degrees(lon), np.degrees(lat)
+
+
+def cap_area(radius: float) -> float:
+    """The area of a spherical cap on the unit sphere."""
+    return 2.0 * np.pi * (1.0 - np.cos(np.radians(radius)))
+
+
+def filled_path(lon, lat, pole=None):
+    """The path `fill_wrapped` draws for a ring on a PlateCarree map."""
+    _, ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    return fill_wrapped(ax, lon, lat, pole=pole).get_paths()[0]
+
+
+def covers(path, lon, lat) -> bool:
+    return bool(path.contains_point((lon, lat)))
+
+
+def test_fill_wrapped_small_cap() -> None:
+    lon, lat = cap(40.0, -75.0, 9.0)
+    path = filled_path(lon, lat)
+    assert covers(path, -75.0, 40.0)
+    for radius, want in [(8.9, True), (9.1, False)]:
+        plon, plat = cap(40.0, -75.0, radius)
+        for bearing in range(0, 360, 45):
+            assert covers(path, plon[bearing], plat[bearing]) is want
+
+
+def test_fill_wrapped_cap_across_the_antimeridian() -> None:
+    lon, lat = cap(52.7, 174.1, 9.0)
+    path = filled_path(lon, lat)
+    assert covers(path, 179.9, 52.7) and covers(path, -179.9, 52.7)
+    assert not covers(path, 0.0, 52.7)
+    region = geo.ring_region(lon, lat)
+    assert np.isclose(geo._sphere_area(region), cap_area(9.0), rtol=1e-3)  # filled once
+    assert len(path.to_polygons()) == 2  # one piece either side of the seam
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["ccw", "cw"])
+@pytest.mark.parametrize("hemisphere", [1.0, -1.0], ids=["north", "south"])
+def test_fill_wrapped_cap_around_a_pole(order, hemisphere) -> None:
+    """The enclosed pole is filled, whatever the sign of the ring's winding."""
+    lon, lat = cap(81.4 * hemisphere, -20.0, 26.0)
+    path = filled_path(lon[::order], lat[::order])
+    for pole_lon in (-170.0, -20.0, 0.0, 160.0):
+        assert covers(path, pole_lon, 89.99 * hemisphere)
+    assert not covers(path, 0.0, -89.99 * hemisphere)
+    assert not covers(path, 160.0, 60.0 * hemisphere)  # 38.6 degrees away
+    assert covers(path, -20.0, 70.0 * hemisphere)
+    region = geo.ring_region(lon[::order], lat[::order])
+    assert np.isclose(geo._sphere_area(region), cap_area(26.0), rtol=1e-3)
+
+
+def test_fill_wrapped_forced_pole_fills_the_complement() -> None:
+    lon, lat = cap(81.4, -20.0, 26.0)
+    path = filled_path(lon, lat, pole="south")
+    assert covers(path, 0.0, -89.99) and not covers(path, 0.0, 89.99)
+    assert covers(path, 160.0, 60.0) and not covers(path, -20.0, 70.0)
+    assert covers(filled_path(lon, lat, pole="north"), 0.0, 89.99)
+
+
+def test_fill_wrapped_pole_fills_the_outside_of_a_ring_round_neither() -> None:
+    """With ``pole`` a ring holding neither pole fills its outside, holding both."""
+    lon, lat = cap(0.0, -160.0, 60.0)
+    path = filled_path(lon, lat, pole="north")
+    assert covers(path, 0.0, 89.99) and covers(path, 0.0, -89.99)
+    assert not covers(path, -160.0, 0.0) and covers(path, 20.0, 0.0)
+    region = geo.ring_region(lon, lat, pole="south")
+    assert np.isclose(geo._sphere_area(region), 4 * np.pi - cap_area(60.0), rtol=1e-3)
+
+
+def test_fill_wrapped_geo_footprint() -> None:
+    """A footprint from GEO spans 163 degrees of longitude and holds neither pole."""
+    lon, lat = cap(0.0, -75.0, 81.3)
+    path = filled_path(lon, lat)
+    assert covers(path, -75.0, 0.0) and covers(path, -75.0, 70.0)
+    assert not covers(path, 105.0, 0.0)
+    assert not covers(path, 0.0, 89.99) and not covers(path, 0.0, -89.99)
+    region = geo.ring_region(lon, lat)
+    assert np.isclose(geo._sphere_area(region), cap_area(81.3), rtol=1e-3)
+
+
+def test_fill_wrapped_ring_through_a_pole() -> None:
+    """A cap whose edge runs through the pole fills the cap, not the rest."""
+    lon, lat = cap(45.0, 30.0, 45.0)
+    assert np.isclose(lat.max(), 90.0)  # bearing 0 lands on the pole
+    path = filled_path(lon, lat)
+    assert covers(path, 30.0, 45.0) and covers(path, 30.0, 89.0)
+    assert not covers(path, -150.0, 89.0) and not covers(path, 0.0, -89.99)
+    assert covers(filled_path(lon, lat, pole="south"), 0.0, -89.99)
+
+
+def test_fill_wrapped_takes_folded_and_unfolded_pole_passes() -> None:
+    """A ring over a pole, continuous past it or unfolded from a geodetic track."""
+    # Up the 0 meridian, over the north pole, down 180E and back along 30N:
+    # in the unfolded plane, 30N on the far side is 150 and runs west.
+    up = np.linspace(30.0, 150.0, 121)
+    flat = np.linspace(0.0, -180.0, 61)[1:]  # back to the start, unfolded
+    continuous = (np.r_[np.zeros_like(up), flat], np.r_[up, np.full_like(flat, 150.0)])
+    # A geodetic track, folded, goes in through unfold_poles.
+    geodetic = geo.unfold_poles(*geo.fold_poles(*continuous))
+    expected = np.pi * (1.0 - np.sin(np.radians(30.0)))
+    for lon, lat in (continuous, geodetic):
+        assert np.isclose(geo._sphere_area(geo.ring_region(lon, lat)), expected, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("lon", "lat", "area"),
+    [
+        # Rings given by their corners: edges run straight in lon/lat.
+        ([0.0, 120.0, 120.0, 0.0], [0.0, 0.0, 10.0, 10.0], 2 * np.pi / 3 * np.sin(np.radians(10))),
+        (
+            [170.0, 290.0, 290.0, 170.0],
+            [-10.0, -10.0, 10.0, 10.0],
+            4 * np.pi / 3 * np.sin(np.radians(10)),
+        ),
+        ([0.0, 120.0, 240.0], [60.0, 60.0, 60.0], 2 * np.pi * (1 - np.sin(np.radians(60)))),
+        # Through a pole, with only two vertices off it.
+        ([0.0, 90.0, 0.0], [0.0, 0.0, 90.0], np.pi / 2),
+        ([0.0, 0.0, 180.0, 180.0], [0.0, 90.0, 0.0, -90.0], 2 * np.pi),
+        # A lune given by its corners alone, all on the poles.
+        ([0.0, 30.0, 30.0, 0.0], [-90.0, -90.0, 90.0, 90.0], np.pi / 3),
+    ],
+)
+def test_fill_wrapped_coarse_rings(lon, lat, area) -> None:
+    for order in (1, -1):
+        region = geo.ring_region(lon[::order], lat[::order])
+        assert np.isclose(geo._sphere_area(region), area, rtol=1e-3)
+
+
+# A 10 deg wide box from 60 deg up over the north pole to 85 deg on the far side.
+_OVER_POLE = 2 * np.pi / 36 * (2 - np.sin(np.radians(60)) - np.sin(np.radians(85)))
+
+
+@pytest.mark.parametrize(
+    ("lon", "lat"),
+    [
+        ([10.0, 20.0, 20.0, 10.0], [60.0, 60.0, 95.0, 95.0]),
+        ([10.0, 20.0, 20.0, 10.0, 10.0], [60.0, 60.0, 95.0, 95.0, 60.0]),
+        # Sides off the meridians, crossing the pole at just over or under 180 deg.
+        ([10.0, 20.0, 20.01, 9.99], [60.0, 60.0, 95.0, 95.0]),
+        ([10.0, 20.0, 19.99, 10.01], [60.0, 60.0, 95.0, 95.0]),
+        # Vertices either side of the pole, rather than edges through it.
+        (
+            [10.0, 20.0, 20.0, 20.0, 20.0, 10.0, 10.0, 10.0, 10.0],
+            [60.0, 60.0, 89.6, 90.4, 95.0, 95.0, 90.4, 89.6, 60.0],
+        ),
+    ],
+)
+def test_fill_wrapped_over_a_pole_wherever_the_ring_starts(lon, lat) -> None:
+    for start in range(len(lon)):
+        region = geo.ring_region(np.roll(lon, start), np.roll(lat, start))
+        assert np.isclose(geo._sphere_area(region), _OVER_POLE, rtol=2e-3)
+
+
+def test_fill_wrapped_edges_are_straight_through_a_pole() -> None:
+    corners = np.array([[0.0, 60.0], [60.0, 120.0], [120.0, 60.0]])
+    dense = np.concatenate(
+        [
+            np.linspace(a, b, 49, endpoint=False)  # none on the pole
+            for a, b in zip(corners, np.roll(corners, -1, axis=0))
+        ]
+    )
+    coarse = geo.ring_region(*corners.T)
+    assert coarse.symmetric_difference(geo.ring_region(*dense.T)).area < 1e-6
+
+
+@pytest.mark.parametrize(
+    "proj",
+    [
+        ccrs.LambertConformal(cutoff=-10),
+        ccrs.LambertConformal(central_latitude=-40, standard_parallels=(-30, -50)),
+    ],
+)
+def test_fills_draw_on_lambert_conformal_cutoffs(proj) -> None:
+    fig, ax = plt.subplots(subplot_kw={"projection": proj})
+    lon = np.linspace(-170.0, 170.0, 50)
+    fill_between_wrapped(ax, lon, np.full(50, 30.0), np.full(50, 45.0))
+    fill_wrapped(ax, [0.0, 20.0, 20.0, 0.0], [30.0, 30.0, 40.0, 40.0])
+    fig.canvas.draw()
+    plt.close(fig)
+
+
+@pytest.mark.parametrize(
+    ("lon", "lat"),
+    [
+        (np.arange(0.0, 360.0, 5.0), np.zeros(72)),  # the equator
+        tuple(cap(0.0, 0.0, 90.0)),  # the meridian circle through both poles
+    ],
+)
+def test_fill_wrapped_hemisphere_ignores_orientation(lon, lat) -> None:
+    forward = geo.ring_region(lon, lat)
+    backward = geo.ring_region(lon[::-1], lat[::-1])
+    assert np.isclose(geo._sphere_area(forward), 2 * np.pi, rtol=1e-3)
+    assert forward.symmetric_difference(backward).area < 1e-6
+
+
+@pytest.mark.parametrize(("centre", "radius"), [((40.0, -75.0), 9.0), ((0.0, -75.0), 81.3)])
+def test_fill_wrapped_ignores_orientation(centre, radius) -> None:
+    lon, lat = cap(*centre, radius)
+    forward = geo.ring_region(lon, lat)
+    backward = geo.ring_region(lon[::-1], lat[::-1])
+    assert forward.symmetric_difference(backward).area < 1e-6
+
+
+def test_fill_wrapped_drops_nans_and_duplicates() -> None:
+    lon, lat = cap(40.0, -75.0, 9.0)
+    clean = geo.ring_region(lon, lat)
+    messy = geo.ring_region(
+        np.r_[np.nan, lon, lon[:1], np.nan], np.r_[np.nan, lat, lat[:1], np.nan]
+    )
+    assert clean.symmetric_difference(messy).area < 1e-6
+
+
+@pytest.mark.parametrize(
+    "draw",
+    [
+        pytest.param(lambda ax: fill_wrapped(ax, *cap(0.0, -75.0, 81.3)), id="footprint"),
+        pytest.param(
+            lambda ax: fill_wrapped(ax, *cap(81.4, -20.0, 26.0), pole="south"),
+            id="beyond-a-hemisphere",
+        ),
+        pytest.param(
+            lambda ax: fill_between_wrapped(
+                ax, np.linspace(-180.0, 180.0, 50), np.full(50, -89.0), np.full(50, 89.0)
+            ),
+            id="global-band",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "proj",
+    [
+        ccrs.Geostationary(-75.0),
+        ccrs.Orthographic(-75.0, 0.0),
+        ccrs.NearsidePerspective(-75.0, 0.0),
+    ],
+    ids=type,
+)
+def test_region_covering_the_whole_view_still_draws(draw, proj) -> None:
+    """A region whose edge is all on the far side of a limited view fills it."""
+    fig, ax = plt.subplots(subplot_kw={"projection": proj})
+    ax.set_global()
+    artist = draw(ax)
+    artist.set_facecolor("red")
+    assert facecolor_pixels(fig, artist) > 0.25 * np.prod(fig.canvas.get_width_height())
+
+
+def test_fill_wrapped_edge_follows_the_ring_not_the_cuts() -> None:
+    """The stroke is the ring itself: no seam at the antimeridian, no pole line."""
+    _, ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    for lon, lat in (cap(52.7, 174.1, 9.0), cap(81.4, -20.0, 26.0)):
+        edge = fill_wrapped(ax, lon, lat, edgecolor="k")._edge_path
+        verts = edge.vertices
+        assert np.abs(verts[:, 1]).max() < 90.0  # never along a pole line
+        joined = edge.codes[1:] == edge.codes[1:].dtype.type(2)  # LINETO
+        seam = (np.abs(verts[:-1, 0]) == 180.0) & (np.abs(verts[1:, 0]) == 180.0) & joined
+        assert not seam.any()  # never down the antimeridian
+
+
+def test_fill_wrapped_edge_reads_raw_longitude_like_the_fill() -> None:
+    """Longitudes that jump 360 where arctan2 wraps outline one lap, as they fill."""
+    _, ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    lon, lat = cap(-75.0, 120.0, 20.0)
+    assert np.abs(np.diff(lon)).max() > 300.0
+    raw = fill_wrapped(ax, lon, lat, edgecolor="k")._edge_path.vertices
+    smooth = fill_wrapped(ax, np.unwrap(lon, period=360.0), lat, edgecolor="k")._edge_path.vertices
+    assert np.allclose(np.sort(raw, axis=0), np.sort(smooth, axis=0))
+
+
+def test_band_whose_edges_cross_keeps_both_lobes() -> None:
+    """Edges that cross make a figure eight, and both lobes fill, as in ax.fill_between."""
+    region = geo.band_region(
+        np.array([0.0, 10.0, 20.0]),
+        np.array([0.0, 5.0, 10.0]),
+        np.array([10.0, 5.0, 0.0]),
+        True,
+        (geo.LAT_MIN, geo.LAT_MAX),
+    )
+    assert np.isclose(region.area, 100.0)
+
+
+def test_fill_wrapped_rejects_a_ring_winding_twice() -> None:
+    lon = np.linspace(0.0, 720.0, 200, endpoint=False)
+    with pytest.raises(ValueError, match="winds 2 times"):
+        geo.ring_region(lon, np.full_like(lon, 50.0))
+
+
+@pytest.mark.parametrize(
+    "proj", [ccrs.PlateCarree(), ccrs.Robinson(), ccrs.Orthographic(-20, 60)], ids=type
+)
+@pytest.mark.parametrize(
+    ("centre", "radius"),
+    [((81.4, -20.0), 26.0), ((0.0, -75.0), 81.3)],
+)
+def test_fill_wrapped_renders_on_projections(proj, centre, radius, tmp_path) -> None:
+    fig, ax = plt.subplots(subplot_kw={"projection": proj})
+    ax.set_global()
+    artist = fill_wrapped(ax, *cap(*centre, radius), facecolor="red", edgecolor="k")
+    fig.savefig(tmp_path / "ring.png")
+    assert artist in ax.collections
+
+
 # the same ground covered in every projection
 
 
@@ -336,6 +650,11 @@ def _draw_band(ax) -> None:
 
 def _draw_corridor(ax) -> None:
     fill_around(ax, *polar_track(), 2.696, facecolor="red")
+
+
+def _draw_both_poles(ax) -> None:
+    """Everything outside a ring round the central Pacific, holding both poles."""
+    fill_wrapped(ax, *cap(0.0, -160.0, 60.0), pole="north", facecolor="red", edgecolor="none")
 
 
 def probe_coverage(proj, draw, probes):
@@ -360,8 +679,15 @@ def probe_coverage(proj, draw, probes):
     with np.errstate(invalid="ignore"):
         column = np.nan_to_num(display[:, 0]).round().astype(int)
         row = height - 1 - np.nan_to_num(display[:, 1]).round().astype(int)
+    # Probes on the limb fall on its antialiased edge pixels, so are left out.
+    inner = proj.domain.buffer(-0.01 * np.sqrt(proj.domain.area))
     shown = (
-        np.isfinite(xy).all(axis=1) & (column >= 0) & (column < width) & (row >= 0) & (row < height)
+        np.isfinite(xy).all(axis=1)
+        & shapely.contains_xy(inner, np.nan_to_num(xy[:, 0]), np.nan_to_num(xy[:, 1]))
+        & (column >= 0)
+        & (column < width)
+        & (row >= 0)
+        & (row < height)
     )
     covered = np.zeros(len(probes), dtype=bool)
     covered[shown] = painted[row[shown], column[shown]]
@@ -389,6 +715,8 @@ def probes():
         pytest.param(ccrs.SouthPolarStereo(), id="SouthPolarStereo"),
         pytest.param(ccrs.Geostationary(), id="Geostationary"),
         pytest.param(ccrs.InterruptedGoodeHomolosine(), id="IGH"),
+        pytest.param(ccrs.LambertConformal(), id="LambertConformal"),
+        pytest.param(ccrs.LambertAzimuthalEqualArea(), id="LambertAzimuthal"),
     ],
 )
 @pytest.mark.parametrize(
@@ -396,6 +724,7 @@ def probes():
     [
         pytest.param(_draw_band, id="fill_between_wrapped"),
         pytest.param(_draw_corridor, id="fill_around"),
+        pytest.param(_draw_both_poles, id="fill_wrapped-both-poles"),
     ],
 )
 def test_same_ground_covered_in_every_projection(proj, draw, probes) -> None:

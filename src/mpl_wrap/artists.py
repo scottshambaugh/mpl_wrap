@@ -61,11 +61,13 @@ class WrapFillBetween(FillBetweenPolyCollection):
         wrapx: np.ndarray | None = None,
         wrapy: np.ndarray | None = None,
         region: RegionBuilder | None = None,
+        outline: Callable[[np.ndarray, np.ndarray], Path] | None = None,
         **kwargs: Any,
     ) -> None:
         self._wrapx = wrapx
         self._wrapy = wrapy
         self._region = region
+        self._outline = outline
         self._band_codes: np.ndarray | None = None
         self._edge_path: Path | None = None
         super().__init__(t_direction, t, f1, f2, **kwargs)
@@ -102,14 +104,17 @@ class WrapFillBetween(FillBetweenPolyCollection):
     def _region_verts(self, t: Any, f1: Any, f2: Any, along_x: bool) -> list[np.ndarray]:
         """Build the band as a closed region (used when a builder was given).
 
-        The region's rings are the band's boundary, with no tile joins inside,
-        so the same path strokes the edge.
+        The edge is stroked along ``outline(t, f1)`` if given, and otherwise
+        along the region's rings.
         """
         assert self._region is not None  # only reached when one was supplied
         t, f1, f2 = (np.asarray(a, dtype=float) for a in (t, f1, f2))
         verts, codes = self._region(t, f1, f2, along_x)
         self._band_codes = codes
-        self._edge_path = Path(verts, codes) if len(verts) else None
+        if self._outline is not None:
+            self._edge_path = self._outline(t, f1)
+        else:
+            self._edge_path = Path(verts, codes) if len(verts) else None
         self._bbox = _band_extent(verts, None, None)
         return [verts]
 

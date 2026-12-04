@@ -20,6 +20,7 @@ from mpl_wrap import (
     fill_around,
     fill_between_wrapped,
     fill_betweenx_wrapped,
+    fill_wrapped,
     hlines_wrapped,
     plot_wrapped,
     scatter_wrapped,
@@ -46,6 +47,7 @@ def test_public_api() -> None:
         "scatter_wrapped",
         "fill_between_wrapped",
         "fill_betweenx_wrapped",
+        "fill_wrapped",
         "hlines_wrapped",
         "vlines_wrapped",
         "axhspan_wrapped",
@@ -868,3 +870,87 @@ def test_fill_around_plain_axes_wraps_into_the_window() -> None:
     verts = _corridor_verts(artist)
     assert verts[:, 1].min() >= 0.0 and verts[:, 1].max() <= 360.0
     assert (verts[:, 1] > 356.0).any() and (verts[:, 1] < 2.0).any()  # both sides of the seam
+
+
+# fill_wrapped
+
+
+def test_fill_wrapped_folds_a_ring_into_the_window_once() -> None:
+    """A square across the seam fills [8, 10] and [0, 2], each once."""
+    pytest.importorskip("shapely")
+    _, ax = plt.subplots()
+    artist = fill_wrapped(ax, [8.0, 12.0, 12.0, 8.0], [0.0, 0.0, 1.0, 1.0], wrapx=(0.0, 10.0))
+    path = artist.get_paths()[0]
+    for x, want in [(9.0, True), (1.0, True), (5.0, False), (11.0, False)]:
+        assert path.contains_point((x, 0.5)) is want
+    spans = sorted((v[:, 0].min(), v[:, 0].max()) for v in path.to_polygons())
+    assert np.allclose(spans, [(0.0, 2.0), (8.0, 10.0)])  # two pieces, no overlap
+    assert artist in ax.collections
+
+
+def test_fill_wrapped_plain_axes_ignores_orientation_and_closure() -> None:
+    pytest.importorskip("shapely")
+    _, ax = plt.subplots()
+    x, y = [8.0, 12.0, 12.0, 8.0], [0.0, 0.0, 1.0, 1.0]
+    a = fill_wrapped(ax, x, y, wrapx=(0.0, 10.0)).get_paths()[0]
+    b = fill_wrapped(ax, x[::-1] + x[-1:], y[::-1] + y[-1:], wrapx=(0.0, 10.0)).get_paths()[0]
+    assert np.allclose(a.get_extents().bounds, b.get_extents().bounds)
+
+
+def test_fill_wrapped_plain_axes_splits_rings_at_nans() -> None:
+    pytest.importorskip("shapely")
+    _, ax = plt.subplots()
+    x = [0.0, 1.0, 1.0, np.nan, 3.0, 4.0, 4.0]
+    y = [0.0, 0.0, 1.0, np.nan, 0.0, 0.0, 1.0]
+    path = fill_wrapped(ax, x, y).get_paths()[0]
+    assert path.contains_point((0.9, 0.2)) and path.contains_point((3.9, 0.2))
+    assert not path.contains_point((2.0, 0.2))
+
+
+def test_fill_wrapped_plain_axes_fills_both_lobes_of_a_figure_eight() -> None:
+    pytest.importorskip("shapely")
+    _, ax = plt.subplots()
+    for order in (1, -1):
+        x, y = [0.0, 2.0, 2.0, 0.0][::order], [0.0, 1.0, 0.0, 1.0][::order]
+        path = fill_wrapped(ax, x, y).get_paths()[0]
+        assert path.contains_point((0.2, 0.5)) and path.contains_point((1.8, 0.5))
+
+
+def test_fill_wrapped_plain_axes_edge_breaks_at_the_seam() -> None:
+    pytest.importorskip("shapely")
+    _, ax = plt.subplots()
+    x, y = [8.0, 12.0, 12.0, 8.0], [0.0, 0.0, 1.0, 1.0]
+    edge = fill_wrapped(ax, x, y, wrapx=(0.0, 10.0), edgecolor="k")._edge_path
+    starts = edge.codes == Path.MOVETO
+    v = edge.vertices
+    assert v[:, 0].min() == 0.0 and v[:, 0].max() == 10.0  # both sides of the seam
+    along_seam = (v[:-1, 0] == v[1:, 0]) & np.isin(v[1:, 0], [0.0, 10.0]) & ~starts[1:]
+    assert not along_seam.any()
+
+
+def test_fill_wrapped_rejects_an_unknown_pole() -> None:
+    _, ax = plt.subplots()
+    with pytest.raises(ValueError, match=r"fill_wrapped\(\) pole='east'"):
+        fill_wrapped(ax, [0.0, 1.0, 1.0], [0.0, 0.0, 1.0], pole="east")
+
+
+def test_fill_wrapped_keeps_lobes_wound_opposite_ways() -> None:
+    # Two squares wound opposite ways, joined along an edge they share.
+    shapely = pytest.importorskip("shapely")
+    from mpl_wrap import geo
+
+    ring = shapely.Polygon(np.c_[[0, 1, 1, 4, 4, 2, 2, 0], [0, 0, 1, 1, 0, 0, 1, 1]])
+    assert np.isclose(geo._polygons([ring]).area, 3.0)
+    star = shapely.Polygon([(np.cos(a), np.sin(a)) for a in np.radians(90 + 144 * np.arange(5))])
+    # The pentagram fills its centre too, by nonzero winding as matplotlib does.
+    assert geo._polygons([star]).area > shapely.make_valid(star).area + 0.2
+
+
+def test_fill_around_at_a_tiny_scale() -> None:
+    pytest.importorskip("shapely")
+    fig, ax = plt.subplots()
+    region = fill_around(
+        ax, np.linspace(0.0, 2.0, 20) * 1e-10, np.zeros(20), width=1e-11, wrapx=(0, 1e-10)
+    )
+    assert len(region.get_paths()[0].vertices) > 4
+    plt.close(fig)
