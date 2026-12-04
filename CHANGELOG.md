@@ -22,6 +22,8 @@
   view
 * Fixed a `fill_between_wrapped` band with colours mapped from an array
   stroking its tile seams
+* Fixed `fill_around` ends using straight lines in
+  lat/lon rather than great circles ([GH#1](https://github.com/scottshambaugh/mpl_wrap/issues/1))
 
 ## [0.3.1] - 2026-09-10
 ### Added

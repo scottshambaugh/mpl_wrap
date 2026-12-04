@@ -31,6 +31,7 @@ from mpl_wrap.plot import _WindowEdgeLocator
 
 ccrs = pytest.importorskip("cartopy.crs")
 shapely = pytest.importorskip("shapely")
+pyproj = pytest.importorskip("pyproj")
 from cartopy.mpl.geoaxes import GeoAxes, InterProjectionTransform
 
 from mpl_wrap import geo
@@ -335,7 +336,7 @@ def cap(lat0: float, lon0: float, radius: float, n: int = 360):
     """The edge of a spherical cap, by the destination formula at ``n`` bearings."""
     b = np.radians(np.arange(n) * 360.0 / n)
     a, p0, l0 = np.radians(radius), np.radians(lat0), np.radians(lon0)
-    lat = np.arcsin(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b))
+    lat = np.arcsin(np.clip(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b), -1, 1))
     lon = l0 + np.arctan2(np.sin(b) * np.sin(a) * np.cos(p0), np.cos(a) - np.sin(p0) * np.sin(lat))
     return np.degrees(lon), np.degrees(lat)
 
@@ -766,9 +767,42 @@ def test_corridor_covers_its_own_track(n) -> None:
     missed = [
         (round(x, 2), round(y, 2))
         for x, y in zip(folded_lon, folded_lat)
-        if not region.buffer(1e-9).contains(Point(x, y))
+        if not region.buffer(1e-8).contains(Point(x, y))  # regions stop 1e-9 short of a pole
     ]
     assert not missed, f"{len(missed)} track points fall outside their own corridor: {missed[:3]}"
+
+
+def test_corridor_is_its_width_from_a_coarse_high_latitude_track() -> None:
+    # GitHub issue #1: 5 deg steps at high latitude, with a corridor 10 deg wide.
+    lon, lat = np.array([55.0, 50.0, 45.0, 40.0, 35.0]), np.array([74.0, 72.0, 70.0, 68.0, 66.0])
+    region = geo.corridor_region(lon, lat, 10.0, (geo.LAT_MIN, geo.LAT_MAX))
+    geod = pyproj.Geod(a=1.0, b=1.0)
+    # Probes square to the track as drawn, straight in lon/lat, ends included.
+    t = np.linspace(0.0, 1.0, 81)
+    track_lon, track_lat = (
+        np.interp(t, np.linspace(0, 1, 5), lon),
+        np.interp(t, np.linspace(0, 1, 5), lat),
+    )
+    heading = geod.inv(track_lon[:-1], track_lat[:-1], track_lon[1:], track_lat[1:])[0]
+    heading = np.append(heading, heading[-1])
+    for arc, inside in ((9.0, True), (11.0, False)):
+        for side in (-90.0, 90.0):
+            plon, plat, _ = geod.fwd(
+                track_lon, track_lat, heading + side, np.full_like(t, np.radians(arc))
+            )
+            # Probes square to the ends lie on the flat end caps, so are left out.
+            assert (shapely.contains_xy(region, plon, plat)[1:-1] == inside).all(), (arc, side)
+    # The caps run through the ends of the track. Straight in lon/lat, they
+    # missed the first end by degrees.
+    assert (shapely.distance(region, shapely.points(lon[[0, -1]], lat[[0, -1]])) < 1e-6).all()
+
+
+def test_corridor_width_per_sample_over_a_pole() -> None:
+    lat = np.linspace(60.0, 120.0, 30)
+    region = geo.corridor_region(
+        np.zeros(30), lat, np.linspace(2.0, 4.0, 30), (geo.LAT_MIN, geo.LAT_MAX)
+    )
+    assert region.area > 0.0
 
 
 def test_corridor_reaches_the_full_length_of_the_track() -> None:

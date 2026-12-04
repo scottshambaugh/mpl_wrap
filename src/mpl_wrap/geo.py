@@ -47,6 +47,8 @@ _MAX_EDGE = 1.0
 # Regions are unioned on a grid this fine relative to their coordinates, well
 # above rounding error and far below anything drawn.
 _GRID = 1e-12
+# Regions stop this far short of the poles, in degrees, far below anything drawn.
+_POLE_GAP = 1e-9
 
 
 def _shapely() -> Any:
@@ -526,8 +528,14 @@ def _complement(shape: Any, lon_min: float) -> Any:
 
 
 def _trim(shape: Any, limits: tuple[float, float], lon_min: float) -> Any:
-    """Trim a region on the globe to the latitude limits, densified for projecting."""
-    return shape.intersection(_lon_band(lon_min, *limits)).segmentize(_MAX_EDGE)
+    """Trim a region on the globe to the latitude limits, densified for projecting.
+
+    It stops a hair short of each pole: an edge along a pole line is only a
+    point on the globe, and cartopy 0.26 fails to project one that crosses an
+    interrupted projection's gap.
+    """
+    lat_lo, lat_hi = max(limits[0], LAT_MIN + _POLE_GAP), min(limits[1], LAT_MAX - _POLE_GAP)
+    return shape.intersection(_lon_band(lon_min, lat_lo, lat_hi)).segmentize(_MAX_EDGE)
 
 
 def _tiles(shape: Any, vertical: bool, origin: float, period: float, move: Any) -> Any:
@@ -716,49 +724,54 @@ def corridor_region(
     limits: tuple[float, float],
     lon_min: float = LON_MIN,
 ) -> Any:
-    """The closed region a corridor of constant width covers on the globe.
+    """The closed region a corridor around a track covers on the globe.
 
     ``width`` is the half-width in degrees of arc, offset perpendicular to the
-    track on a sphere. Each point is offset along the bearing of the leg leaving
-    it, which suits a smoothly sampled track such as a ground track. Latitudes
-    past a pole are folded over it first, so a continuous ground track goes
-    straight in. Where the track runs over a pole the corridor includes the
-    polar cap within ``width`` of it.
+    track on a sphere, and may vary per sample. The track is split into legs of
+    at most ``_MAX_EDGE`` along its drawn path, and each point is offset square
+    to the bearing of the leg leaving it. Each end of the corridor is an arc of
+    the great circle square to the track through its end point. Latitudes past
+    a pole are folded over it first, so a continuous ground track goes straight
+    in. Where the track runs over a pole the corridor includes the polar cap
+    within ``width`` of it.
     """
     shapely = _shapely()
     lon = np.asarray(lon, dtype=float)
     lat = np.asarray(lat, dtype=float)
     if len(lon) < 2:  # no pair of points, so no direction to offset from
         return shapely.Polygon()
+    half = np.broadcast_to(np.asarray(width, dtype=float), lon.shape)
 
-    # A segment that straddles a pole has no single direction, since its two
-    # ends sit on opposite meridians once folded, so the corridor is broken
-    # across it. A sample is inserted either side of each pole the track
-    # crosses first, which keeps that break to a hair's width of track. A
-    # coarsely sampled segment can clear several poles in one step.
+    # Long legs are split along the track as drawn, straight in longitude and
+    # unfolded latitude, so the offset edges follow it closely.
+    step = np.maximum(np.abs(np.diff(lon)), np.abs(np.diff(lat)))
+    pieces = np.ceil(np.nan_to_num(step, nan=0.0, posinf=0.0) / _MAX_EDGE).clip(1).astype(np.int64)
+    leg = np.repeat(np.arange(len(lon) - 1), pieces)
+    frac = (np.arange(len(leg)) - np.repeat(np.cumsum(pieces) - pieces, pieces)) / pieces[leg]
+    split = frac > 0  # only finite legs are split
+
+    def resample(a: np.ndarray) -> np.ndarray:
+        out = a[leg]
+        out[split] += frac[split] * (a[leg[split] + 1] - out[split])
+        return np.append(out, a[-1])
+
+    lon, lat, half = resample(lon), resample(lat), resample(half)
+
+    # A leg that straddles a pole has no single direction, since its two ends
+    # sit on opposite meridians once folded, so the corridor is broken across
+    # it. A sample is inserted either side of the pole, which keeps that break
+    # to a hair's width of track. Split legs each cross one pole at most.
     bands = pole_bands(lat)
     finite = np.isfinite(lon) & np.isfinite(lat)
-    gap = 1e-9  # small enough to be invisible, large enough to land in its band
-    out_lon, out_lat = list(lon), list(lat)
-    added = 0
-    for i in np.nonzero((np.diff(bands) != 0) & finite[:-1] & finite[1:])[0]:
-        span = lat[i + 1] - lat[i]
-        rising = span > 0
-        levels = (
-            range(int(bands[i]) + 1, int(bands[i + 1]) + 1)
-            if rising
-            else range(int(bands[i]), int(bands[i + 1]), -1)
-        )
-        for level in levels:
-            pole = LAT_MIN + _LAT_PERIOD * level
-            crossing_lon = lon[i] + (pole - lat[i]) / span * (lon[i + 1] - lon[i])
-            at = i + 1 + added
-            out_lon[at:at] = [crossing_lon, crossing_lon]
-            out_lat[at:at] = [pole - gap, pole + gap] if rising else [pole + gap, pole - gap]
-            added += 2
-    lon, lat = np.asarray(out_lon, dtype=float), np.asarray(out_lat, dtype=float)
-
-    half = np.broadcast_to(np.asarray(width, dtype=float), lon.shape)
+    i = np.nonzero((np.diff(bands) != 0) & finite[:-1] & finite[1:])[0]
+    pole = LAT_MIN + _LAT_PERIOD * np.maximum(bands[i], bands[i + 1])
+    rising = lat[i + 1] > lat[i]
+    gap = np.where(rising, 1e-9, -1e-9)  # invisible, but lands in its band
+    crossing = lon[i] + (pole - lat[i]) / (lat[i + 1] - lat[i]) * (lon[i + 1] - lon[i])
+    at = np.repeat(i + 1, 2)
+    lon = np.insert(lon, at, np.repeat(crossing, 2))
+    lat = np.insert(lat, at, np.column_stack([pole - gap, pole + gap]).ravel())
+    half = np.insert(half, at, np.repeat(half[i], 2))
     bands = pole_bands(lat)  # from the unfolded latitude: folding erases the crossings
     fold_lon, fold_lat = fold_poles(lon, lat)
     points = np.column_stack([fold_lon, fold_lat])
@@ -767,9 +780,8 @@ def corridor_region(
     joined = np.append(np.diff(bands) == 0, False) & finite & np.append(finite[1:], False)
 
     # Spherical trigonometry, in radians: the bearing of each leg, carried to
-    # the final point, then each point moved ``half`` degrees of arc along the
-    # bearings 90 degrees either side of it. Broken samples are kept out of the
-    # trig with placeholder coordinates.
+    # the final point. Broken samples are kept out of the trig with
+    # placeholder coordinates.
     lon_r = np.radians(np.where(finite, fold_lon, 0.0))
     lat_r = np.radians(np.where(finite, fold_lat, 0.0))
     dlon = np.diff(lon_r)
@@ -779,29 +791,47 @@ def corridor_region(
     ) * np.cos(dlon)
     bearing = np.arctan2(east, north)
     bearing = np.append(bearing, bearing[-1])
-    dist = np.radians(half)
-    sides = []
-    for side in (-0.5 * np.pi, 0.5 * np.pi):
-        az = bearing + side
-        lat2 = np.arcsin(np.sin(lat_r) * np.cos(dist) + np.cos(lat_r) * np.sin(dist) * np.cos(az))
-        lon2 = lon_r + np.arctan2(
-            np.sin(az) * np.sin(dist) * np.cos(lat_r), np.cos(dist) - np.sin(lat_r) * np.sin(lat2)
+
+    def across(i: Any, arc: Any) -> np.ndarray:
+        """Points ``arc`` degrees from sample ``i``, square to its bearing: left negative."""
+        dist, az = np.radians(arc), bearing[i] + 0.5 * np.pi
+        lat2 = np.arcsin(
+            np.clip(
+                np.sin(lat_r[i]) * np.cos(dist) + np.cos(lat_r[i]) * np.sin(dist) * np.cos(az),
+                -1,
+                1,
+            )
         )
-        sides.append(np.column_stack([np.degrees(lon2), np.degrees(lat2)]))
-    left, right = sides
+        lon2 = lon_r[i] + np.arctan2(
+            np.sin(az) * np.sin(dist) * np.cos(lat_r[i]),
+            np.cos(dist) - np.sin(lat_r[i]) * np.sin(lat2),
+        )
+        # Hung off the sample's own longitude, so edges unwrap with the track.
+        offset = _short_way(np.degrees(lon2) - points[i, 0])
+        return np.column_stack([offset, np.degrees(lat2)])
 
     rings = []
     for run in _runs(joined | np.append(False, joined[:-1])):
-        # Unwrap the track's longitude, then hang each edge off its own track
-        # point. The step from one edge to the other at the far end of the ring
-        # is a real jump of up to twice the width, most of a turn near a pole,
-        # so the ring itself is never unwrapped.
-        centre = np.unwrap(points[run][:, 0], period=360.0)
-        sides = []
-        for edge in (left, right):
-            offset = _short_way(edge[run][:, 0] - points[run][:, 0])
-            sides.append(np.column_stack([centre + offset, edge[run][:, 1]]))
-        rings.append(shapely.Polygon(np.vstack([sides[0], sides[1][::-1]])))
+        # Out along the left edge, round the far end, back along the right
+        # edge and round the near end. Each end is an arc of the great circle
+        # square to the track, through its end point.
+        n = len(run)
+        far, near = (
+            np.linspace(-half[i], half[i], int(np.ceil(2 * half[i] / _MAX_EDGE)) + 1)
+            for i in (run[-1], run[0])
+        )
+        at = np.concatenate(
+            [
+                np.arange(n),
+                np.full(len(far), n - 1),
+                np.arange(n)[::-1],
+                np.zeros(len(near), dtype=int),
+            ]
+        )
+        arc = np.concatenate([-half[run], far, half[run[::-1]], near[::-1]])
+        ring = across(run[at], arc)
+        ring[:, 0] += np.unwrap(points[run][:, 0], period=360.0)[at]
+        rings.append(shapely.Polygon(ring))
 
     # The track passes exactly through each pole it runs over, so every point
     # within ``width`` of the pole is within ``width`` of the track: the polar
@@ -965,12 +995,16 @@ def set_lims(ax: Axes, crs: Any, wrapx: Any, wrapy: Any) -> None:
     """Set a GeoAxes' extent from the wrap window(s), in the window's own CRS.
 
     The window goes through ``set_extent``, since ``set_xlim`` and ``set_ylim``
-    take projected units. ``set_extent`` raises on an extent covering the whole
-    globe, which is degenerate in most projections, and ``set_global`` is used
-    there.
+    take projected units. An extent covering the whole globe is degenerate in
+    most projections, which cartopy may reject or mis-fit, so ``set_global`` is
+    used there.
     """
     x0, x1 = wrapx if wrapx is not None else crs.x_limits
     y0, y1 = wrapy if wrapy is not None else crs.y_limits
+    (cx0, cx1), (cy0, cy1) = crs.x_limits, crs.y_limits
+    if x1 - x0 >= cx1 - cx0 and y0 <= cy0 and y1 >= cy1:
+        ax.set_global()  # type: ignore[attr-defined]
+        return
     try:
         ax.set_extent([x0, x1, y0, y1], crs=crs)  # type: ignore[attr-defined]
     except ValueError:

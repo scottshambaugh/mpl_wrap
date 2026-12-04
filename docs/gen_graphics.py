@@ -232,7 +232,7 @@ def _ring(lat0: float, lon0: float, radius: float, n: int = 360) -> tuple[Any, A
     """The points ``radius`` degrees of arc from a centre, at ``n`` bearings."""
     b = np.radians(np.linspace(0.0, 360.0, n, endpoint=False))
     a, p0, l0 = np.radians(radius), np.radians(lat0), np.radians(lon0)
-    lat = np.arcsin(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b))
+    lat = np.arcsin(np.clip(np.sin(p0) * np.cos(a) + np.cos(p0) * np.sin(a) * np.cos(b), -1, 1))
     lon = l0 + np.arctan2(np.sin(b) * np.sin(a) * np.cos(p0), np.cos(a) - np.sin(p0) * np.sin(lat))
     return np.degrees(lon), np.degrees(lat)
 
