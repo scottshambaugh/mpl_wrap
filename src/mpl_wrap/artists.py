@@ -127,22 +127,17 @@ class WrapFillBetween(FillBetweenPolyCollection):
         it would draw seams across the band. The edge, when visible, is instead
         stroked from the wrapped band boundary built by ``_make_verts``.
         """
-        # Resolve colours now: the first update_scalarmappable call inside
-        # Collection.draw resets them from the originals, undoing the swaps below.
+        # Resolve colours once: Collection.draw maps them again from the
+        # originals, which would undo the swaps below, so that is skipped.
         self.update_scalarmappable()
         edge = np.asarray(self.get_edgecolor(), dtype=float)
         widths = np.asarray(self.get_linewidth(), dtype=float)
-        if (
-            self._edge_path is None
-            or self.get_array() is not None  # mapped colours repopulate during draw
-            or edge.size == 0
-            or not edge[:, 3].any()
-            or not widths.any()
-        ):
+        if self._edge_path is None or edge.size == 0 or not edge[:, 3].any() or not widths.any():
             super().draw(renderer)
             return
         state = self._paths, self._facecolors, self._edgecolors, self._hatch
         try:
+            self.update_scalarmappable = lambda: None  # type: ignore[method-assign]
             self._edgecolors = np.empty((0, 4))
             super().draw(renderer)
             self._paths = [self._edge_path]
@@ -152,6 +147,7 @@ class WrapFillBetween(FillBetweenPolyCollection):
             super().draw(renderer)
         finally:
             self._paths, self._facecolors, self._edgecolors, self._hatch = state
+            del self.update_scalarmappable
 
     def set_verts(self, verts: Any, closed: bool = True) -> None:
         """Set the tiles as one compound path, so the union fills once."""

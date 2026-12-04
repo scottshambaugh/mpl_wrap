@@ -235,30 +235,20 @@ def pole_polyline(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndar
     return out_lon, out_lat, sample_idx
 
 
-def _nonzero(shape: Any) -> list[Any]:
-    """The faces of an invalid shape's rings that matplotlib fills, by nonzero winding.
+def _nonzero(ring: Any) -> np.ndarray:
+    """The faces of a self-crossing polygon that matplotlib fills, by nonzero winding.
 
-    Each ring is cut at its crossings into faces, and each face is kept if the
+    The ring is cut at its crossings into faces, and each face is kept if the
     ring winds round it, either way and any number of times. Holes are cut
-    out after. Anything but a polygon is dropped.
+    out after.
     """
-    shapely = _shapely()
-    parts = []
-    for ring in shapely.get_parts(shape):
-        if ring.geom_type == "Polygon" and not ring.is_empty:
-            parts.extend(_nonzero_ring(ring))
-    return parts
-
-
-def _nonzero_ring(ring: Any) -> list[Any]:
-    """`_nonzero` for one polygon."""
     shapely = _shapely()
     xy = np.asarray(ring.exterior.coords)[:, :2]
     faces = shapely.get_parts(
         shapely.polygonize(shapely.get_parts(shapely.unary_union(shapely.LineString(xy))))
     )
     if not len(faces):
-        return []
+        return faces
     points = shapely.get_coordinates(shapely.point_on_surface(faces))
     a = xy[None, :-1] - points[:, None]
     b = xy[None, 1:] - points[:, None]
@@ -267,7 +257,7 @@ def _nonzero_ring(ring: Any) -> list[Any]:
     shape = shapely.unary_union(faces[winding != 0])
     for hole in ring.interiors:
         shape = shape.difference(shapely.Polygon(hole))
-    return list(shapely.get_parts(shape))
+    return shapely.get_parts(shape)
 
 
 def _polygons(rings: Any) -> Any:
@@ -279,17 +269,18 @@ def _polygons(rings: Any) -> Any:
     the coordinates, so pieces moved a whole period apart meet without a gap.
     """
     shapely = _shapely()
-    areas: list[Any] = []
-    for ring in rings:
-        parts = shapely.get_parts(ring) if ring.is_valid else _nonzero(ring)
-        areas.extend(p for p in parts if p.geom_type == "Polygon" and not p.is_empty)
-    if not areas:
+    rings = np.asarray(rings, dtype=object)
+    valid = shapely.is_valid(rings)
+    parts = shapely.get_parts(rings[valid])
+    broken = shapely.get_parts(rings[~valid])
+    areas = np.concatenate([parts, *map(_nonzero, broken[shapely.get_type_id(broken) == 3])])
+    areas = areas[(shapely.get_type_id(areas) == 3) & ~shapely.is_empty(areas)]  # polygons
+    if not len(areas):
         return shapely.Polygon()
     if len(areas) == 1:
         return areas[0]
-    shape = shapely.MultiPolygon(areas)
-    grid = _GRID * float(np.abs(shape.bounds).max())
-    return shapely.unary_union(shape, grid_size=grid or None)
+    grid = _GRID * float(np.abs(shapely.total_bounds(areas)).max())
+    return shapely.union_all(areas, grid_size=grid or None)
 
 
 def _runs(good: np.ndarray, min_len: int = 2) -> Any:
@@ -607,20 +598,35 @@ def plane_corridor_region(
     length = np.hypot(dx, dy)
     leg = finite[:-1] & finite[1:] & (length > 0)
     length = np.where(leg, length, 1.0)
-    normal = np.column_stack([-dy / length, dx / length])
     at = np.column_stack([x, y])
-    pieces = []
-    for i in np.nonzero(leg)[0]:
-        offset0, offset1 = half[i] * normal[i], half[i + 1] * normal[i]
-        pieces.append(
-            shapely.Polygon(
-                [at[i] + offset0, at[i + 1] + offset1, at[i + 1] - offset1, at[i] - offset0]
-            )
+    joins = np.nonzero(leg[:-1] & leg[1:])[0] + 1
+    if (half == half[0]).all():
+        # One width throughout: GEOS buffers each run of legs whole. Its flat
+        # end cap cuts into the round join of a vertex close behind it, so only
+        # those joins are added back.
+        runs = list(_runs(np.append(leg, False) | np.append(False, leg)))
+        body = shapely.buffer(
+            np.array([shapely.LineString(at[run]) for run in runs], dtype=object),
+            half[0],
+            quad_segs=16,
+            cap_style="flat",
+            join_style="round",
         )
-    for i in np.nonzero(leg[:-1] & leg[1:])[0] + 1:
-        pieces.append(shapely.Point(at[i]).buffer(half[i]))
-    if not pieces:
-        return shapely.Polygon()
+        ends = np.concatenate([np.empty(0, dtype=int), *(run[[0, -1]] for run in runs)])
+        reach = shapely.dwithin(
+            shapely.points(at[joins])[:, None], shapely.points(at[ends]), 2 * half[0]
+        )
+        joins = joins[reach.any(axis=1)]
+    else:
+        i = np.nonzero(leg)[0]
+        normal = np.column_stack([-dy[i], dx[i]]) / length[i, None]
+        start, end = half[i, None] * normal, half[i + 1, None] * normal
+        body = shapely.polygons(
+            np.stack([at[i] + start, at[i + 1] + end, at[i + 1] - end, at[i] - start], axis=1)
+        )
+    pieces = np.concatenate(
+        [body, shapely.buffer(shapely.points(at[joins]), half[joins], quad_segs=16)]
+    )
     return to_window(_polygons(pieces), wrapx, wrapy)
 
 

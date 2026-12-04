@@ -310,34 +310,6 @@ def _wrap_to_segments(
     return [np.column_stack([xs[run], ys[run]]) for run in _contiguous_runs(idx) if len(run) >= 2]
 
 
-def _period_and_offsets(wrapy: np.ndarray, *ys: np.ndarray) -> tuple[float, range]:
-    """Return the wrap period and the integer period offsets covering the data."""
-    y0, y1 = wrapy
-    period = y1 - y0
-    ymin = min(float(np.nanmin(y)) for y in ys)
-    ymax = max(float(np.nanmax(y)) for y in ys)
-    m_min = int(np.floor((ymin - y1) / period))
-    m_max = int(np.ceil((ymax - y0) / period))
-    return period, range(m_min, m_max + 1)
-
-
-def _band_ring(x: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
-    """The band as one closed ring: out along lo, back along hi."""
-    return np.column_stack([np.concatenate([x, x[::-1]]), np.concatenate([lo, hi[::-1]])])
-
-
-def _tile(ring: np.ndarray, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Repeat a ring at every (dx, dy) offset as one MOVETO-separated path.
-
-    Broadcast rather than looped per offset, so a fast angle needing thousands
-    of tiles is built in one shot.
-    """
-    verts = (ring[None, :, :] - offsets[:, None, :]).reshape(-1, 2)
-    codes = np.full(len(verts), Path.LINETO, dtype=np.uint8)
-    codes[:: len(ring)] = Path.MOVETO
-    return verts, codes
-
-
 def _tiled_band_vertices(
     x: np.ndarray,
     lo: np.ndarray,
@@ -345,15 +317,64 @@ def _tiled_band_vertices(
     wrapx: np.ndarray | None,
     wrapy: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Tile the band at every (x, y) period offset into one path."""
-    px = 0.0 if wrapx is None else wrapx[1] - wrapx[0]
-    py = 0.0 if wrapy is None else wrapy[1] - wrapy[0]
-    nx = np.fromiter(range(1) if wrapx is None else _period_and_offsets(wrapx, x)[1], dtype=float)
-    my = np.fromiter(
-        range(1) if wrapy is None else _period_and_offsets(wrapy, lo, hi)[1], dtype=float
+    """Tile the band at its period offsets into one path of closed rings.
+
+    The band is cut into pieces wherever its sample, or its middle, moves to
+    another period, and each piece is tiled over just the offsets it reaches.
+    So a band drifting through many periods costs its length, not its length
+    times the periods. Neighbouring pieces share a sample, so they abut. All
+    pieces and tiles are built in one shot rather than looped.
+    """
+    n = len(x)
+    if n == 0:
+        return np.empty((0, 2)), np.empty(0, dtype=np.uint8)
+    axes = ((wrapx, x, x), (wrapy, lo, hi))
+    moved = np.zeros(n - 1, dtype=bool)
+    for window, low, high in axes:
+        if window is not None:
+            moved |= np.diff(np.floor((0.5 * (low + high) - window[0]) / np.diff(window)[0])) != 0
+    start = np.r_[0, np.nonzero(moved)[0] + 1]
+    end = np.r_[start[1:], n - 1]  # inclusive: each piece shares its last sample
+
+    # The period offsets each piece reaches along each axis: first to first + count - 1.
+    first, count, period = [], [], []
+    for window, low, high in axes:
+        if window is None:
+            first.append(np.zeros(len(start)))
+            count.append(np.ones(len(start), dtype=np.int64))
+            period.append(0.0)
+            continue
+        w0, w1 = (float(v) for v in window)
+        least = np.minimum(np.minimum.reduceat(low, start), low[end])
+        most = np.maximum(np.maximum.reduceat(high, start), high[end])
+        first.append(np.floor((least - w1) / (w1 - w0)))
+        count.append((np.ceil((most - w0) / (w1 - w0)) - first[-1] + 1).astype(np.int64))
+        period.append(w1 - w0)
+
+    # One tile per piece and offset pair, each the piece's ring: out along lo,
+    # back along hi, then closed on its first vertex.
+    piece, j = _expand(count[0] * count[1])
+    shift_x = (first[0][piece] + j % count[0][piece]) * period[0]
+    shift_y = (first[1][piece] + j // count[0][piece]) * period[1]
+    length = end[piece] - start[piece] + 1
+    tile, k = _expand(2 * length + 1)
+    k[k == 2 * length[tile]] = 0
+    back = k >= length[tile]
+    sample = start[piece][tile] + np.where(back, 2 * length[tile] - 1 - k, k)
+    verts = np.column_stack(
+        [x[sample] - shift_x[tile], np.where(back, hi[sample], lo[sample]) - shift_y[tile]]
     )
-    offsets = np.column_stack([np.tile(nx, len(my)) * px, np.repeat(my, len(nx)) * py])
-    return _closed_subpaths(*_tile(_band_ring(x, lo, hi), offsets))
+    codes = np.full(len(verts), Path.LINETO, dtype=np.uint8)
+    last = np.cumsum(2 * length + 1) - 1
+    codes[last - 2 * length] = Path.MOVETO
+    codes[last] = Path.CLOSEPOLY
+    return verts, codes
+
+
+def _expand(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For ``counts[i]`` items per group: each item's group, and its index in the group."""
+    group = np.repeat(np.arange(len(counts)), counts)
+    return group, np.arange(len(group)) - np.repeat(np.cumsum(counts) - counts, counts)
 
 
 def _saturated_band_vertices(
@@ -362,18 +383,9 @@ def _saturated_band_vertices(
     """Build the y-wrapped band path, collapsing saturated x-runs to a rectangle.
 
     Where the band spans a full period it fills the window, so each contiguous
-    saturated x-run becomes one rectangle instead of a stack of tiles. The
-    remaining narrow runs are tiled locally over just their own period offsets.
-    This avoids building the thousands of window-spanning tiles a fast, mostly
-    saturated angle would otherwise need.
-
-    The rectangle runs a period past the window on each side, so a stroked edge
-    is clipped away. A saturated stretch is covered everywhere and has no
-    boundary to draw. A join between two pieces is not a band edge either, so
-    each piece is left open along the side it shares, which filling closes
-    implicitly and stroking skips. Rings are rolled, never reversed, to put that
-    open edge on the shared side, since an opposite-wound piece would cancel
-    against its neighbour.
+    saturated x-run becomes one rectangle instead of a stack of tiles, run a
+    period past the window on each side. The narrow runs between are tiled,
+    each reaching one sample into its saturated neighbours so the pieces abut.
     """
     y0, y1 = wrapy
     period = y1 - y0
@@ -381,34 +393,18 @@ def _saturated_band_vertices(
     codes: list[np.ndarray] = []
     n = len(x)
     bounds = np.concatenate([[0], np.nonzero(np.diff(full))[0] + 1, [n]])
+    rectangle = np.array([Path.MOVETO, *[Path.LINETO] * 3, Path.CLOSEPOLY], dtype=np.uint8)
     for start, stop in pairwise(bounds):
-        open_left, open_right = start > 0, stop < n
-        share_right = open_right and not open_left
         if full[start]:
             xa, xb = x[start], x[stop - 1]
-            ring = np.array(
-                [[xa, y0 - period], [xb, y0 - period], [xb, y1 + period], [xa, y1 + period]]
-            )
-            offsets = np.zeros((1, 2))
+            low, high = y0 - period, y1 + period
+            verts.append(np.array([[xa, low], [xb, low], [xb, high], [xa, high], [xa, low]]))
+            codes.append(rectangle)
         else:
-            # Each narrow run reaches one sample into the neighbouring saturated
-            # region, so its tiles abut the rectangle with no gap.
-            sl = slice(max(int(start) - 1, 0), min(int(stop - 1) + 1, n - 1) + 1)
-            lo_r, hi_r, x_r = lo[sl], hi[sl], x[sl]
-            m = np.arange(
-                int(np.floor((lo_r.min() - y1) / period)),
-                int(np.ceil((hi_r.max() - y0) / period)) + 1,
-                dtype=float,
-            )
-            ring = _band_ring(x_r, lo_r, hi_r)
-            offsets = np.column_stack([np.zeros(len(m)), m * period])
-        if share_right:
-            ring = np.roll(ring, -len(ring) // 2, axis=0)
-        v, c = _tile(ring, offsets)
-        verts.append(v)
-        codes.append(c)
-        if not (open_left or open_right):  # both caps are real: close it, as ax.fill_between does
-            verts[-1], codes[-1] = _closed_subpaths(verts[-1], codes[-1])
+            sl = slice(max(int(start) - 1, 0), min(int(stop), n - 1) + 1)
+            v, c = _tiled_band_vertices(x[sl], lo[sl], hi[sl], None, wrapy)
+            verts.append(v)
+            codes.append(c)
     if not verts:
         return np.empty((0, 2)), np.empty(0, dtype=np.uint8)
     return np.concatenate(verts), np.concatenate(codes)
@@ -597,23 +593,6 @@ def _polyline_path(x: np.ndarray, y: np.ndarray) -> Path:
     codes = np.full(len(verts), Path.LINETO, dtype=np.uint8)
     codes[np.cumsum([0] + [len(r) for r in runs[:-1]])] = Path.MOVETO
     return Path(verts, codes)
-
-
-def _closed_subpaths(verts: np.ndarray, codes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Terminate every subpath with an explicit CLOSEPOLY.
-
-    Filling closes subpaths implicitly, but point-in-path tests do not: without
-    this, a hit test on the compound path joins one tile to the next and reports
-    coverage between them.
-    """
-    if len(verts) == 0:
-        return verts, codes
-    starts = np.nonzero(codes == Path.MOVETO)[0]
-    ends = np.append(starts[1:], len(codes))
-    close = np.array([Path.CLOSEPOLY], dtype=np.uint8)
-    out_v = [a for s, e in zip(starts, ends) for a in (verts[s:e], verts[s : s + 1])]
-    out_c = [a for s, e in zip(starts, ends) for a in (codes[s:e], close)]
-    return np.concatenate(out_v), np.concatenate(out_c)
 
 
 def _band_extent(verts: np.ndarray, wrapx: np.ndarray | None, wrapy: np.ndarray | None) -> Bbox:

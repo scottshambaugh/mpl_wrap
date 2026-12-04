@@ -14,6 +14,8 @@
 * Fixed filled regions on a geographic axes losing a lobe where their edges
   cross, or not drawing when they cover a whole orthographic or geostationary
   view
+* Fixed a `fill_between_wrapped` band with colours mapped from an array
+  stroking its tile seams
 ### Removed
 
 ## [0.3.1] - 2026-09-10

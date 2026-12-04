@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from matplotlib.collections import FillBetweenPolyCollection, LineCollection
+from matplotlib.colors import ListedColormap
 from matplotlib.container import ErrorbarContainer
 from matplotlib.patches import Rectangle, StepPatch
 from matplotlib.path import Path
@@ -29,10 +30,18 @@ from mpl_wrap import (
     step_wrapped,
     vlines_wrapped,
 )
-from mpl_wrap.data import _closed_subpaths
 from mpl_wrap.plot import _PiFormatter, _WindowEdgeLocator
 
 WRAP360 = (0.0, 360.0)
+
+
+def _closed_subpaths(verts: np.ndarray, codes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """End every subpath with a CLOSEPOLY, as hit tests need and filling implies."""
+    if len(verts) == 0:
+        return verts, codes
+    starts = np.nonzero(codes == Path.MOVETO)[0]
+    ends = np.append(starts[1:], len(codes))
+    return np.insert(verts, ends, verts[starts], axis=0), np.insert(codes, ends, Path.CLOSEPOLY)
 
 
 def _arr(values: Any) -> np.ndarray:
@@ -954,3 +963,29 @@ def test_fill_around_at_a_tiny_scale() -> None:
     )
     assert len(region.get_paths()[0].vertices) > 4
     plt.close(fig)
+
+
+def test_fill_between_drifting_through_many_periods_stays_small() -> None:
+    # Each stretch is tiled over only the periods it reaches, not every one.
+    t = np.linspace(0.0, 100.0, 10_000)
+    fig, ax = plt.subplots()
+    band = fill_between_wrapped(ax, t, 720.0 * t - 20.0, 720.0 * t + 20.0, wrapy=WRAP360)
+    assert len(_path(band).vertices) < 20 * len(t)
+    plt.close(fig)
+
+
+def test_fill_between_mapped_colours_stroke_only_the_band_edge() -> None:
+    t = np.linspace(0.0, 10.0, 200)
+    images = []
+    for mapped in (False, True):
+        fig, ax = plt.subplots(figsize=(3, 2), dpi=60)
+        band = fill_between_wrapped(
+            ax, t, 80.0 * t - 20.0, 80.0 * t + 20.0, wrapy=WRAP360, edgecolor="k", linewidth=2
+        )
+        if mapped:
+            band.set_array(np.array([0.5]))
+            band.set_cmap(ListedColormap(["C0"]))
+        fig.canvas.draw()
+        images.append(np.asarray(fig.canvas.buffer_rgba(), dtype=float))
+        plt.close(fig)
+    assert np.abs(images[0] - images[1]).max() < 1.0
