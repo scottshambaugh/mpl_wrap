@@ -69,6 +69,7 @@ the first argument plus optional `wrapx` / `wrapy` `(min, max)` windows:
 | `vlines_wrapped(ax, x, ymin, ymax)`      | `ax.vlines`       |
 | `axhspan_wrapped(ax, ymin, ymax)`        | `ax.axhspan`      |
 | `axvspan_wrapped(ax, xmin, xmax)`        | `ax.axvspan`      |
+| `fill_wrapped(ax, x, y)`                 | `ax.fill`         |
 | `fill_between_wrapped(ax, x, y1, y2)`    | `ax.fill_between` |
 | `fill_betweenx_wrapped(ax, y, x1, x2)`   | `ax.fill_betweenx`|
 | `step_wrapped(ax, x, y, where=...)`      | `ax.step`         |
@@ -92,7 +93,8 @@ automatic tick density. Opt out with `set_lims=False` / `edge_ticks=False`,
 or pass `seam_lines=True` to mark the window edges with lines.
 
 You must pass the original unwrapped data for these to work.
-If your data is already wrapped, [`np.unwrap`](https://numpy.org/doc/stable/reference/generated/numpy.unwrap.html) may be able to recover that if it's sampled at a high enough rate.
+If your data is already wrapped, [`np.unwrap`](https://numpy.org/doc/stable/reference/generated/numpy.unwrap.html)
+may be able to recover that if it's sampled at a high enough rate.
 
 ### API
 
@@ -148,10 +150,12 @@ plot_wrapped(ax, times, signal)
 
 ### Geographic data (longitude and latitude)
 
-When wrapping around a globe, latitude is not periodic. A track that runs past the north pole comes back down the opposite side of the Earth, 180 deg away in longitude.
+When wrapping around a globe, latitude is not periodic. A track that runs past the
+north pole comes back down the opposite side of the Earth, 180 deg away in longitude.
 With `geographic=True`, `mpl_wrap` folds latitude at the poles and wraps longitude
-at the antimeridian. The helper functions `fold_poles` and `unfold_poles` can be used to do this operation on the data directly. On a cartopy `GeoAxes` this is on by default, but it works with
-normal axes as well.
+at the antimeridian. The helper functions `fold_poles` and `unfold_poles` can be used
+to do this operation on the data directly. On a cartopy `GeoAxes` this is on by default,
+but it works with normal axes as well.
 
 ```python
 import cartopy.crs as ccrs
@@ -174,11 +178,19 @@ scatter_wrapped(ax, lon[::40], lat[::40])
   <img src="https://raw.githubusercontent.com/scottshambaugh/mpl_wrap/main/docs/geo_demo.png" alt="A ground track crossing the poles and the dateline on a Robinson projection" width="600">
 </p>
 
+Geodetic routines keep latitude within the poles, so a track from one arrives
+with a 180° jump in longitude wherever it passed over a pole. `unfold_poles`
+undoes that, making the track continuous past the poles as the helpers expect:
+
+```python
+lon, lat = unfold_poles(lon, lat)  # then plot_wrapped(ax, lon, lat) as above
+```
+
 On a geographic axes `fill_around`'s `width` is in degrees of arc on the
 sphere. `fill_wrapped` fills a closed shape. Which side of the area's boundary
 to shade is ambiguous, so it automatically fills the smaller region, or the one
 holding the pole you pass as `pole="north"` or `pole="south"`. The filled
-helpers need shapely, which cartopy already installs.
+helpers need *shapely* (which *cartopy* already installs).
 
 ```python
 from cartopy.geodesic import Geodesic
@@ -195,22 +207,10 @@ fill_wrapped(ax, lon, lat, pole="north", facecolor=("C0", 0.3), edgecolor="C0") 
   <img src="https://raw.githubusercontent.com/scottshambaugh/mpl_wrap/main/docs/fill_demo.png" alt="Demonstration of fill_wrapped on a world map" width="700">
 </p>
 
-Geodetic routines keep latitude within the poles, so a track from one arrives
-with a 180° jump in longitude wherever it passed over a pole. `unfold_poles`
-undoes that, making the track continuous past the poles as the helpers expect:
-
-```python
-lon, lat = unfold_poles(lon, lat)  # then plot_wrapped(ax, lon, lat) as above
-```
-
-cartopy's path transform emits a shapely `RuntimeWarning` for every NaN-broken
-line on a `GeoAxes`, which is every seam crossing. `mpl_wrap` silences that one
-message when it draws on a `GeoAxes`. A plain `ax.plot` with a NaN in it does
-the same thing and is not affected.
-
 ### Radians
 
-Windows that are multiples of π/2 are automatically detected and labeled with ticks that are fractions of π.
+Windows that are multiples of π/2 are automatically detected and labeled with ticks
+that are fractions of π.
 
 ```python
 set_wrap(ax, wrapy=(-np.pi, np.pi))
